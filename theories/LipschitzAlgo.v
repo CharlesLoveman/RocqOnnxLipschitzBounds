@@ -13,6 +13,21 @@ Open Scope string_scope.
 
 (** * Computable DAG Lipschitz bound algorithm over ONNX [ModelProto] *)
 
+(** Pure identity hook for progress logging during OCaml extraction.
+    Definitionally equal to [f tt] in Rocq (zero impact on proofs/axioms);
+    extracted to a verbose logger in OCaml. *)
+Definition trace_step {A : Type} (_ : string) (f : unit -> A) : A := f tt.
+
+Definition node_label (n : NodeProto) : string :=
+  match n with
+  | NodeProto_constructor _ _ nm op _ _ _ _ _ _ =>
+      let op_s := match op with Some s => s | None => "?" end in
+      match nm with
+      | Some s => op_s ++ " (" ++ s ++ ")"
+      | None => op_s
+      end
+  end.
+
 Fixpoint assoc_lookup {A : Type} (s : string) (env : list (string * A)) : option A :=
   match env with
   | [] => None
@@ -29,14 +44,15 @@ Fixpoint build_const_env (inits : list TensorProto) : error_option (list (string
       match tensor_name tp with
       | None => Error "Lipschitz: initializer without name"
       | Some nm =>
-          match tensorQ_of_proto tp with
-          | None => Error ("Lipschitz: unsupported dtype or non-finite weight in initializer " ++ nm)
-          | Some tq =>
-              match build_const_env rest with
-              | Error e => Error e
-              | Success env' => Success ((nm, tq) :: env')
-              end
-          end
+          trace_step ("  initializer: " ++ nm) (fun _ =>
+            match tensorQ_of_proto tp with
+            | None => Error ("Lipschitz: unsupported dtype or non-finite weight in initializer " ++ nm)
+            | Some tq =>
+                match build_const_env rest with
+                | Error e => Error e
+                | Success env' => Success ((nm, tq) :: env')
+                end
+            end)
       end
   end.
 
@@ -168,10 +184,11 @@ Fixpoint run_nodes (p : norm_kind) (shn : string -> option (seq nat))
   match nodes with
   | [] => Success lenv
   | n :: ns =>
-      match step_node p shn cenv lenv n with
-      | Error e => Error e
-      | Success lenv' => run_nodes p shn cenv lenv' ns
-      end
+      trace_step ("  node: " ++ node_label n) (fun _ =>
+        match step_node p shn cenv lenv n with
+        | Error e => Error e
+        | Success lenv' => run_nodes p shn cenv lenv' ns
+        end)
   end.
 
 Fixpoint aggregate_outputs (p : norm_kind) (lenv : list (string * Q))
@@ -196,21 +213,24 @@ Fixpoint aggregate_outputs (p : norm_kind) (lenv : list (string * Q))
 
 (** Top-level computable Lipschitz bound computation on a [ModelProto]. *)
 Definition lipschitz_model (p : norm_kind) (m : ModelProto) : error_option Q :=
-  if negb (model_well_formed m) then
-    Error "Lipschitz: ONNX model failed well-formedness check (must be opset 23 acyclic Gemm/Relu graph)"
-  else
-    match m with
-    | ModelProto_constructor _ _ _ _ _ _ _
-        (Some (GraphProto_constructor nodes _ inits _ _ inps outs _ _ _)) _ _ _ _ =>
-        match build_const_env inits with
-        | Error e => Error e
-        | Success cenv =>
-            let shn := infer_dims nodes inps inits in
-            let lenv0 := build_input_lip_env inps (build_init_lip_env inits) in
-            match run_nodes p shn cenv lenv0 nodes with
+  trace_step "Checking model well-formedness..." (fun _ =>
+    if negb (model_well_formed m) then
+      Error "Lipschitz: ONNX model failed well-formedness check (must be opset 23 acyclic Gemm/Relu graph)"
+    else
+      match m with
+      | ModelProto_constructor _ _ _ _ _ _ _
+          (Some (GraphProto_constructor nodes _ inits _ _ inps outs _ _ _)) _ _ _ _ =>
+          trace_step "Decoding constant initializers to exact rationals..." (fun _ =>
+            match build_const_env inits with
             | Error e => Error e
-            | Success lenv_final => aggregate_outputs p lenv_final outs
-            end
-        end
-    | _ => Error "Lipschitz: model has no graph"
-    end.
+            | Success cenv =>
+                let shn := infer_dims nodes inps inits in
+                let lenv0 := build_input_lip_env inps (build_init_lip_env inits) in
+                trace_step "Propagating Lipschitz bounds through graph nodes..." (fun _ =>
+                  match run_nodes p shn cenv lenv0 nodes with
+                  | Error e => Error e
+                  | Success lenv_final => aggregate_outputs p lenv_final outs
+                  end)
+            end)
+      | _ => Error "Lipschitz: model has no graph"
+      end).

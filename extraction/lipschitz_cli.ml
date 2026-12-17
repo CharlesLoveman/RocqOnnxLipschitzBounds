@@ -1,8 +1,7 @@
 (* Verified ONNX ReLU Neural Network Lipschitz Constant CLI
  *
  * Uses `protoc --decode=onnx.ModelProto` to deserialize a binary `.onnx` file
- * into text proto format, then invokes the Rocq-extracted verified pipeline
- * `Rocq_lipschitz.compute_lipschitz_from_text`.
+ * into text proto format, then invokes the Rocq-extracted verified pipeline.
  *)
 
 let default_proto_path () =
@@ -70,7 +69,6 @@ let format_exact_rational (n : Z.t) (d : Z.t) : string =
 let format_decimal_upper_bound ?(decimals = 6) (n : Z.t) (d : Z.t) : string =
   let scale = Z.pow (Z.of_int 10) decimals in
   let scaled_num = Z.mul n scale in
-  (* Ceiling division for non-negative scaled_num and positive d *)
   let ceil_val =
     if Z.geq scaled_num Z.zero then
       Z.div (Z.add scaled_num (Z.pred d)) d
@@ -87,7 +85,7 @@ type norm_choice = NormLInf | NormL1 | NormBoth
 
 let usage () =
   Printf.eprintf
-    "Usage: %s [--norm linf|l1|both] [--proto <path/to/onnx.proto>] <model.onnx>\n"
+    "Usage: %s [-v|--verbose] [--norm linf|l1|both] [--proto <path/to/onnx.proto>] <model.onnx>\n"
     Sys.argv.(0);
   Printf.eprintf "Computes a Rocq-verified upper bound on the Lipschitz constant of a ReLU ONNX network.\n"
 
@@ -95,6 +93,7 @@ let parse_args () =
   let norm = ref NormBoth in
   let proto = ref None in
   let model = ref None in
+  let verbose = ref false in
   let i = ref 1 in
   let n = Array.length Sys.argv in
   while !i < n do
@@ -102,6 +101,9 @@ let parse_args () =
     | "-h" | "--help" ->
         usage ();
         exit 0
+    | "-v" | "--verbose" ->
+        verbose := true;
+        i := !i + 1
     | "--norm" ->
         if !i + 1 >= n then (usage (); exit 2);
         (match String.lowercase_ascii Sys.argv.(!i + 1) with
@@ -135,12 +137,14 @@ let parse_args () =
       exit 2
   | Some m ->
       let p = match !proto with Some p -> p | None -> default_proto_path () in
-      (!norm, p, m)
+      (!verbose, !norm, p, m)
 
-let run_one (label : string) (nk : Rocq_lipschitz.norm_kind) (text_proto : string) : bool =
-  match Rocq_lipschitz.compute_lipschitz_from_text nk text_proto with
+let run_one (label : string) (nk : Rocq_lipschitz.norm_kind) (model : Rocq_lipschitz.modelProto) : bool =
+  Lipschitz_log.log "=== Computing %s Lipschitz bound ===" label;
+  match Rocq_lipschitz.lipschitz_model nk model with
   | Rocq_lipschitz.Success q ->
       let (num, den) = reduced_q q in
+      Lipschitz_log.log "Finished %s bound." label;
       Printf.printf "%s Lipschitz bound: %s (<= %s)\n%!"
         label
         (format_exact_rational num den)
@@ -151,19 +155,36 @@ let run_one (label : string) (nk : Rocq_lipschitz.norm_kind) (text_proto : strin
       false
 
 let () =
-  let (norm_choice, proto_path, model_path) = parse_args () in
+  let (verbose, norm_choice, proto_path, model_path) = parse_args () in
+  Lipschitz_log.verbose := verbose;
+  Lipschitz_log.reset_timer ();
+  Lipschitz_log.log "Decoding binary ONNX via protoc: %s" model_path;
   match decode_binary_to_text_proto proto_path model_path with
   | Error msg ->
       Printf.eprintf "Error: %s\n%!" msg;
       exit 1
   | Ok text_proto ->
-      let ok =
-        match norm_choice with
-        | NormLInf -> run_one "L_inf" Rocq_lipschitz.LInf text_proto
-        | NormL1 -> run_one "L_1" Rocq_lipschitz.L1 text_proto
-        | NormBoth ->
-            let ok1 = run_one "L_inf" Rocq_lipschitz.LInf text_proto in
-            let ok2 = run_one "L_1" Rocq_lipschitz.L1 text_proto in
-            ok1 && ok2
-      in
-      if not ok then exit 1
+      Lipschitz_log.log "Decoded text proto (%d bytes); parsing into ModelProto..."
+        (String.length text_proto);
+      (match Rocq_lipschitz.onnx_converter_to_onnx_model text_proto with
+       | Rocq_lipschitz.Error e ->
+           Printf.eprintf "Error: ONNX parse error: %s\n%!" e;
+           exit 1
+       | Rocq_lipschitz.Success raw_model ->
+           Lipschitz_log.log "Normalizing raw_data initializer payloads...";
+           (match Rocq_lipschitz.normalize_model_raw_data raw_model with
+            | Rocq_lipschitz.Error e ->
+                Printf.eprintf "Error: ONNX raw_data decode error: %s\n%!" e;
+                exit 1
+            | Rocq_lipschitz.Success model ->
+                let ok =
+                  match norm_choice with
+                  | NormLInf -> run_one "L_inf" Rocq_lipschitz.LInf model
+                  | NormL1 -> run_one "L_1" Rocq_lipschitz.L1 model
+                  | NormBoth ->
+                      let ok1 = run_one "L_inf" Rocq_lipschitz.LInf model in
+                      let ok2 = run_one "L_1" Rocq_lipschitz.L1 model in
+                      ok1 && ok2
+                in
+                Lipschitz_log.log "Done.";
+                if not ok then exit 1))
