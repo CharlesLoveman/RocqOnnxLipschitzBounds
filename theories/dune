@@ -1,0 +1,11 @@
+(rocq.theory
+ (name Lipschitz)
+ (theories Stdlib micromega_plugin Flocq mathcomp
+   ONNXFormalization.External
+   ONNXFormalization.ProtobufDatatypes
+   ONNXFormalization.ProtobufConverter
+   ONNXFormalization.ONNXConverter
+   ONNXFormalization.ONNXEvaluator
+   ONNXFormalization.VNNLIB.Core
+   ONNXFormalization.VNNLIB.ONNX)
+ (package lipschitz))

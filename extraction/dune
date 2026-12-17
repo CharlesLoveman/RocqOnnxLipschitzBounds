@@ -1,0 +1,18 @@
+(rocq.extraction
+ (prelude lipschitz_extraction)
+ (extracted_modules rocq_lipschitz)
+ (theories Stdlib micromega_plugin Flocq HB elpi elpi_elpi mathcomp
+   ONNXFormalization.External
+   ONNXFormalization.ProtobufDatatypes
+   ONNXFormalization.ProtobufConverter
+   ONNXFormalization.ONNXConverter
+   ONNXFormalization.ONNXEvaluator
+   ONNXFormalization.VNNLIB.Core
+   ONNXFormalization.VNNLIB.ONNX
+   Lipschitz))
+
+(executable
+ (name lipschitz_cli)
+ (public_name lipschitz-cli)
+ (package lipschitz)
+ (libraries unix zarith))

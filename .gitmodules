@@ -1,0 +1,3 @@
+[submodule "vendor/onnx-formalization"]
+	path = vendor/onnx-formalization
+	url = https://github.com/verinncoq/onnx-formalization.git
