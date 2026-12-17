@@ -15,4 +15,4 @@
  (name lipschitz_cli)
  (public_name lipschitz-cli)
  (package lipschitz)
- (libraries unix zarith))
+ (libraries unix zarith pbrt))

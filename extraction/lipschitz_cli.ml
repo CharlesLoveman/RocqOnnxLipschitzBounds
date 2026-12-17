@@ -1,7 +1,11 @@
 (* Verified ONNX ReLU Neural Network Lipschitz Constant CLI
  *
- * Uses `protoc --decode=onnx.ModelProto` to deserialize a binary `.onnx` file
- * into text proto format, then invokes the Rocq-extracted verified pipeline.
+ * By default, decodes binary `.onnx` protobuf files directly in OCaml via
+ * `Onnx_binary_decoder` (using `pbrt`) into the extracted Rocq `modelProto`,
+ * then invokes the formally verified `Rocq_lipschitz.lipschitz_model`.
+ *
+ * Pass `--protoc` to use the legacy `protoc --decode` + Rocq text-proto parser
+ * path instead.
  *)
 
 let default_proto_path () =
@@ -14,8 +18,8 @@ let default_proto_path () =
   | Some p -> p
   | None -> "vendor/onnx-formalization/data/onnx.proto"
 
-let decode_binary_to_text_proto (protobuf_schema : string) (input_file : string)
-  : (string, string) result =
+let decode_via_protoc (protobuf_schema : string) (input_file : string)
+  : (Rocq_lipschitz.modelProto, string) result =
   if not (Sys.file_exists protobuf_schema) then
     Error (Printf.sprintf "ONNX schema not found at: %s (pass --proto <path>)" protobuf_schema)
   else if not (Sys.file_exists input_file) then
@@ -28,11 +32,21 @@ let decode_binary_to_text_proto (protobuf_schema : string) (input_file : string)
         (Filename.quote protobuf_schema)
         (Filename.quote input_file)
     in
+    Lipschitz_log.log "Decoding binary ONNX via protoc: %s" input_file;
     try
       let ic = Unix.open_process_in cmd in
       let text_proto = In_channel.input_all ic in
       match Unix.close_process_in ic with
-      | Unix.WEXITED 0 -> Ok text_proto
+      | Unix.WEXITED 0 ->
+          Lipschitz_log.log "Decoded text proto (%d bytes); parsing into ModelProto..."
+            (String.length text_proto);
+          (match Rocq_lipschitz.onnx_converter_to_onnx_model text_proto with
+           | Rocq_lipschitz.Error e -> Error ("ONNX parse error: " ^ e)
+           | Rocq_lipschitz.Success raw_model ->
+               Lipschitz_log.log "Normalizing raw_data initializer payloads...";
+               (match Rocq_lipschitz.normalize_model_raw_data raw_model with
+                | Rocq_lipschitz.Error e -> Error ("ONNX raw_data decode error: " ^ e)
+                | Rocq_lipschitz.Success model -> Ok model))
       | Unix.WEXITED code ->
           Error (Printf.sprintf "protoc exited with status %d while decoding %s" code input_file)
       | Unix.WSIGNALED sig_num ->
@@ -85,7 +99,7 @@ type norm_choice = NormLInf | NormL1 | NormBoth
 
 let usage () =
   Printf.eprintf
-    "Usage: %s [-v|--verbose] [--norm linf|l1|both] [--proto <path/to/onnx.proto>] <model.onnx>\n"
+    "Usage: %s [-v|--verbose] [--norm linf|l1|both] [--protoc] [--proto <path/to/onnx.proto>] <model.onnx>\n"
     Sys.argv.(0);
   Printf.eprintf "Computes a Rocq-verified upper bound on the Lipschitz constant of a ReLU ONNX network.\n"
 
@@ -94,6 +108,7 @@ let parse_args () =
   let proto = ref None in
   let model = ref None in
   let verbose = ref false in
+  let use_protoc = ref false in
   let i = ref 1 in
   let n = Array.length Sys.argv in
   while !i < n do
@@ -103,6 +118,9 @@ let parse_args () =
         exit 0
     | "-v" | "--verbose" ->
         verbose := true;
+        i := !i + 1
+    | "--protoc" ->
+        use_protoc := true;
         i := !i + 1
     | "--norm" ->
         if !i + 1 >= n then (usage (); exit 2);
@@ -137,7 +155,7 @@ let parse_args () =
       exit 2
   | Some m ->
       let p = match !proto with Some p -> p | None -> default_proto_path () in
-      (!verbose, !norm, p, m)
+      (!verbose, !use_protoc, !norm, p, m)
 
 let run_one (label : string) (nk : Rocq_lipschitz.norm_kind) (model : Rocq_lipschitz.modelProto) : bool =
   Lipschitz_log.log "=== Computing %s Lipschitz bound ===" label;
@@ -155,36 +173,26 @@ let run_one (label : string) (nk : Rocq_lipschitz.norm_kind) (model : Rocq_lipsc
       false
 
 let () =
-  let (verbose, norm_choice, proto_path, model_path) = parse_args () in
+  let (verbose, use_protoc, norm_choice, proto_path, model_path) = parse_args () in
   Lipschitz_log.verbose := verbose;
   Lipschitz_log.reset_timer ();
-  Lipschitz_log.log "Decoding binary ONNX via protoc: %s" model_path;
-  match decode_binary_to_text_proto proto_path model_path with
+  let decoded =
+    if use_protoc then decode_via_protoc proto_path model_path
+    else Onnx_binary_decoder.decode_file model_path
+  in
+  match decoded with
   | Error msg ->
       Printf.eprintf "Error: %s\n%!" msg;
       exit 1
-  | Ok text_proto ->
-      Lipschitz_log.log "Decoded text proto (%d bytes); parsing into ModelProto..."
-        (String.length text_proto);
-      (match Rocq_lipschitz.onnx_converter_to_onnx_model text_proto with
-       | Rocq_lipschitz.Error e ->
-           Printf.eprintf "Error: ONNX parse error: %s\n%!" e;
-           exit 1
-       | Rocq_lipschitz.Success raw_model ->
-           Lipschitz_log.log "Normalizing raw_data initializer payloads...";
-           (match Rocq_lipschitz.normalize_model_raw_data raw_model with
-            | Rocq_lipschitz.Error e ->
-                Printf.eprintf "Error: ONNX raw_data decode error: %s\n%!" e;
-                exit 1
-            | Rocq_lipschitz.Success model ->
-                let ok =
-                  match norm_choice with
-                  | NormLInf -> run_one "L_inf" Rocq_lipschitz.LInf model
-                  | NormL1 -> run_one "L_1" Rocq_lipschitz.L1 model
-                  | NormBoth ->
-                      let ok1 = run_one "L_inf" Rocq_lipschitz.LInf model in
-                      let ok2 = run_one "L_1" Rocq_lipschitz.L1 model in
-                      ok1 && ok2
-                in
-                Lipschitz_log.log "Done.";
-                if not ok then exit 1))
+  | Ok model ->
+      let ok =
+        match norm_choice with
+        | NormLInf -> run_one "L_inf" Rocq_lipschitz.LInf model
+        | NormL1 -> run_one "L_1" Rocq_lipschitz.L1 model
+        | NormBoth ->
+            let ok1 = run_one "L_inf" Rocq_lipschitz.LInf model in
+            let ok2 = run_one "L_1" Rocq_lipschitz.L1 model in
+            ok1 && ok2
+      in
+      Lipschitz_log.log "Done.";
+      if not ok then exit 1
